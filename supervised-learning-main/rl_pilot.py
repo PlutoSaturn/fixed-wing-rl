@@ -596,7 +596,7 @@ def ray_dirs(chi, device):
     return v
 
 
-def ray_hits(pos, dirs, env_ids, W, drop=None, rng=None):
+def ray_hits(pos, dirs, env_ids, W, drop=None, rng=None, walls=True):
     """Exact distance (m) along each ray to the first inflated obstacle piece or box wall it hits.
     pos (N, 3), dirs (N, R, 3) unit, flight frame. 0 if the ray starts inside an obstacle; RAY_RANGE_M
     if nothing is hit within range. Same shapes as envgen/sdf(): inflated spheroids are ellipsoids
@@ -667,7 +667,13 @@ def ray_hits(pos, dirs, env_ids, W, drop=None, rng=None):
     dw = rot(dirs)
     inv = 1.0 / torch.where(dw.abs() < eps, torch.full_like(dw, eps), dw)
     tw = torch.where(dw > 0, (W["hi"] - pw) * inv, (W["lo"] - pw) * inv)
-    tw = torch.where(dw.abs() < eps, big, tw).clamp(min=0.0).min(-1).values
+    tw = torch.where(dw.abs() < eps, big, tw).clamp(min=0.0)
+    if walls == "floor":                                    # (a camera: only the ground is real, not the box)
+        tw = torch.where(dw[..., 2] < -eps, tw[..., 2], big)
+    elif walls:
+        tw = tw.min(-1).values
+    else:
+        tw = torch.full_like(tw[..., 0], 1e9)
     return torch.clamp(torch.minimum(t_hit, tw), max=RAY_RANGE_M if rng is None else rng)
 
 
@@ -1137,12 +1143,11 @@ class Sim:
         vert = torch.where(ahead, vert, torch.zeros_like(vert))
         return lat, vert, miss
 
-    def step(self, act):
-        """-> reward (N,), done (N,) bool, status (N,) int, controls used (N, 3)."""
+    def advance(self, act):
+        """Move every flight one step DT under actions act -> (x before, x at mid-step, x after, controls).
+        (A subclass can replace the dynamics: rl_pilot6.py's 6-DOF aircraft.)"""
         import torch
         a = self.af
-        self.clock += 1
-        self.u_before = self.u
         u = self.apply_envelope(act)
         x = self.x
         k1 = self.f(x, u); k2 = self.f(x + 0.5 * DT * k1, u)
@@ -1153,6 +1158,19 @@ class Sim:
         xn[:, 4] = xn[:, 4].clamp(-gmax, gmax)
         xn[:, 3] = torch.clamp(xn[:, 3], max=a["V_MAX"])
         self.x, self.u, self.t = xn, u, self.t + DT
+        return x, mid, xn, u
+
+    def stalled(self, xn):
+        """Flights that are stalled after this step (3-DOF: below V_MIN)."""
+        return xn[:, 3] < self.af["V_MIN"]
+
+    def step(self, act):
+        """-> reward (N,), done (N,) bool, status (N,) int, controls used (N, 3)."""
+        import torch
+        a = self.af
+        self.clock += 1
+        self.u_before = self.u
+        x, mid, xn, u = self.advance(act)
         h = sdf(torch.stack([mid[:, :3], xn[:, :3]], 1), self.env, self.W, drop=self.drop)   # (N, 2)
         h_min = h.min(1).values
         g = self.W["goal"][self.env]
@@ -1188,7 +1206,7 @@ class Sim:
         miss_at_plane = torch.hypot(xn[:, 1] - g[:, 1], xn[:, 2] - g[:, 2])
         status = torch.zeros(self.n, dtype=torch.long, device=self.dev)
         status = torch.where(self.t > TIME_LIMIT_X * self.tref, torch.full_like(status, 5), status)
-        status = torch.where(xn[:, 3] < a["V_MIN"], torch.full_like(status, 4), status)
+        status = torch.where(self.stalled(xn), torch.full_like(status, 4), status)
         cy, sy = torch.cos(self.W["yaw"][self.env]), torch.sin(self.W["yaw"][self.env])
         pw = torch.stack([xn[:, 0] * cy - xn[:, 1] * sy, xn[:, 0] * sy + xn[:, 1] * cy, xn[:, 2]], -1) \
             + self.W["origin"][self.env]
@@ -1255,7 +1273,7 @@ class Sim:
         return r, status > 0, status, u
 
 
-def make_agent(device, obs_dim=None, bias=(0.4, 0.0, 0.0), img_shape=None):
+def make_agent(device, obs_dim=None, bias=(0.4, 0.0, 0.0), img_shape=None, act_dim=3):
     """Actor-critic. The flier: make_agent(device) (OBS_DIM inputs, no images, starts near trim thrust,
     no turn). The strategist: make_agent(device, STRAT_DIM, (0, 0, 0), FAR_SHAPE) (its far scans go
     through a small CNN; starts with: toward the goal, 2 km, level)."""
@@ -1284,11 +1302,11 @@ def make_agent(device, obs_dim=None, bias=(0.4, 0.0, 0.0), img_shape=None):
             super().__init__()
             if img_shape:
                 self.img_a, self.img_c = ImgEnc(*img_shape), ImgEnc(*img_shape)
-            self.actor, self.critic = trunk(3), trunk(1)
+            self.actor, self.critic = trunk(act_dim), trunk(1)
             nn.init.zeros_(self.actor[-1].weight)
             with torch.no_grad():
                 self.actor[-1].bias.copy_(torch.tensor(list(bias)))
-            self.log_std = nn.Parameter(torch.full((3,), LOG_STD_INIT))
+            self.log_std = nn.Parameter(torch.full((act_dim,), LOG_STD_INIT))
 
         def mean(self, o, m):
             if img_shape:
